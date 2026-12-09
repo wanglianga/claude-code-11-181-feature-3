@@ -1,10 +1,10 @@
 import { createContext, useContext } from 'react';
-import type { GardenStore } from './GardenStore';
+import type { SeedStore } from './SeedStore';
 
-export const StoreContext = createContext<GardenStore | null>(null);
+export const StoreContext = createContext<SeedStore | null>(null);
 
-export function useStore(): GardenStore {
+export function useStore(): SeedStore {
   const store = useContext(StoreContext);
-  if (!store) throw new Error('GardenStore 未注入');
+  if (!store) throw new Error('SeedStore 未注入');
   return store;
 }

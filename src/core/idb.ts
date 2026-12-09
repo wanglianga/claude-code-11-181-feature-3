@@ -1,8 +1,8 @@
-import type { OverlayEvent } from './types';
+import type { SeedEvent } from './types';
 
-const DB_NAME = 'garden-desk-db';
+const DB_NAME = 'seed-exchange-db';
 const STORE = 'kv';
-const EVENTS_KEY = 'overlay-events-v1';
+const EVENTS_KEY = 'seed-events-v1';
 const META_KEY = 'meta-v1';
 
 export interface PersistedMeta {
@@ -38,16 +38,16 @@ function tx<T>(mode: IDBTransactionMode, fn: (store: IDBObjectStore) => IDBReque
   );
 }
 
-export async function loadEvents(): Promise<OverlayEvent[]> {
+export async function loadEvents(): Promise<SeedEvent[]> {
   try {
     const rows = await tx('readonly', (s) => s.get(EVENTS_KEY));
-    return Array.isArray(rows) ? (rows as OverlayEvent[]) : [];
+    return Array.isArray(rows) ? (rows as SeedEvent[]) : [];
   } catch {
     return [];
   }
 }
 
-export async function saveEvents(events: OverlayEvent[]): Promise<void> {
+export async function saveEvents(events: SeedEvent[]): Promise<void> {
   await tx('readwrite', (s) => s.put(events, EVENTS_KEY));
   const meta: PersistedMeta = { updatedAt: Date.now(), eventCount: events.length };
   await tx('readwrite', (s) => s.put(meta, META_KEY));

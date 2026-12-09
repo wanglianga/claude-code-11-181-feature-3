@@ -1,8 +1,8 @@
 services:
-  garden-desk:
+  seed-exchange-desk:
     build: .
-    image: garden-desk:latest
-    container_name: garden-desk
+    image: seed-exchange-desk:latest
+    container_name: seed-exchange-desk
     ports:
       - "8080:8080"
     restart: unless-stopped

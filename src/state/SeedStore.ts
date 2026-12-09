@@ -1,38 +1,37 @@
-import { generateBaseline } from '../core/baseline';
+import { generateSeedBaseline } from '../core/seeds';
 import {
+  buildEvent,
   commitEvent,
   createEngineState,
-  executePaste,
+  decideAndClaim,
   replay,
-  resolveConflictOne,
   undoOp,
   type ActorCtx,
   type EngineState,
-  type PasteExecution,
 } from '../core/engine';
-import type { OverlayEvent, PasteCellVerdict } from '../core/types';
+import type { ClaimResult, SeedEvent } from '../core/types';
 import { clearEvents, loadEvents, saveEvents } from '../core/idb';
 
 type SyncMessage =
-  | { type: 'events'; from: string; events: OverlayEvent[] }
-  | { type: 'snapshot'; from: string; events: OverlayEvent[] };
+  | { type: 'events'; from: string; events: SeedEvent[] }
+  | { type: 'snapshot'; from: string; events: SeedEvent[] };
 
-const CHANNEL = 'garden-desk-sync-v1';
-const LS_FALLBACK = 'garden-desk-sync-msg-v1';
+const CHANNEL = 'seed-exchange-sync-v1';
+const LS_FALLBACK = 'seed-exchange-sync-msg-v1';
 
 function makeTabId(): string {
   try {
-    const existing = sessionStorage.getItem('garden-tab-id');
+    const existing = sessionStorage.getItem('seed-tab-id');
     if (existing) return existing;
-    const id = `tab-${Math.random().toString(36).slice(2, 10)}`;
-    sessionStorage.setItem('garden-tab-id', id);
+    const id = `win-${Math.random().toString(36).slice(2, 10)}`;
+    sessionStorage.setItem('seed-tab-id', id);
     return id;
   } catch {
-    return `tab-${Math.random().toString(36).slice(2, 10)}`;
+    return `win-${Math.random().toString(36).slice(2, 10)}`;
   }
 }
 
-export class GardenStore {
+export class SeedStore {
   readonly tabId = makeTabId();
   private state: EngineState;
   private listeners = new Set<() => void>();
@@ -42,7 +41,7 @@ export class GardenStore {
   private hydrated = false;
 
   constructor() {
-    const baseline = generateBaseline();
+    const baseline = generateSeedBaseline();
     this.state = createEngineState(baseline);
     if (typeof BroadcastChannel !== 'undefined') {
       this.channel = new BroadcastChannel(CHANNEL);
@@ -84,16 +83,13 @@ export class GardenStore {
     };
   }
 
-  /**
-   * useSyncExternalStore 依赖快照引用变化：原地 mutation 后必须给出新的顶层引用，
-   * 否则 React 认为状态未变而跳过重渲染（Map 内容已变但引用相等）。
-   */
+  /** useSyncExternalStore 依赖快照引用变化：原地 mutation 后给出新的顶层引用 */
   private bump(): void {
     this.state = { ...this.state };
   }
 
-  /** 本地提交一批事件（同 op 或不同 op 均可），落盘并广播 */
-  applyLocal(events: OverlayEvent[]): void {
+  /** 本地提交一批事件，落盘并广播到其他窗口 */
+  applyLocal(events: SeedEvent[]): void {
     if (events.length === 0) return;
     for (const e of events) commitEvent(this.state, e);
     this.bump();
@@ -102,65 +98,66 @@ export class GardenStore {
     this.emit();
   }
 
-  /** 本地撤销：过滤本 op 事件后整体重放，广播快照让其他标签页对齐 */
-  undoLocal(nextEvents: OverlayEvent[]): void {
-    this.state = replay(this.state.baseline, nextEvents);
-    this.persist();
-    this.post({ type: 'snapshot', from: this.tabId, events: nextEvents });
-    this.emit();
+  /** 登记一袋（重新登记会把已撤销袋重新上架） */
+  registerBag(bagNo: number, gardener: string, note: string): SeedEvent {
+    const e = buildEvent('register', bagNo, this.actor(gardener), { note });
+    this.applyLocal([e]);
+    return e;
   }
 
-  /** 粘贴执行：成功格作为同一批次提交，拒绝/冲突清单返回给 UI */
-  runPaste(verdicts: PasteCellVerdict[], gardener: string): PasteExecution {
-    const exec = executePaste(this.state, verdicts, this.actor(gardener));
-    this.bump();
-    this.persist();
-    this.post({ type: 'events', from: this.tabId, events: exec.events });
-    this.emit();
-    return exec;
+  /** 撤销一袋 */
+  revokeBag(bagNo: number, gardener: string, reason: string): SeedEvent {
+    const e = buildEvent('revoke', bagNo, this.actor(gardener), { reason });
+    this.applyLocal([e]);
+    return e;
   }
 
-  /** 冲突格逐格覆盖：独立 opId，撤销范围仅限该格 */
-  resolveOne(v: PasteCellVerdict, gardener: string): boolean {
-    const r = resolveConflictOne(this.state, v, this.actor(gardener));
-    if ('skipped' in r) return false;
-    this.bump();
-    this.persist();
-    this.post({ type: 'events', from: this.tabId, events: [r.event] });
-    this.emit();
-    return true;
-  }
-
-  /** 批量覆盖：逐格仍是独立 opId（可单独撤销），但只触发一次渲染与一次广播 */
-  resolveMany(verdicts: PasteCellVerdict[], gardener: string): number {
-    const events: OverlayEvent[] = [];
-    for (const v of verdicts) {
-      if (v.status !== 'conflict') continue;
-      const r = resolveConflictOne(this.state, v, this.actor(gardener));
-      if (!('skipped' in r)) events.push(r.event);
+  /**
+   * 领取一袋：引擎内同步裁决。失去资格立即拒绝（accepted=false），
+   * 调用方据此在 180ms 预算内给出拒绝反馈；成功则广播并返回凭证。
+   */
+  claimBag(bagNo: number, gardener: string): ClaimResult {
+    const result = decideAndClaim(this.state, bagNo, this.actor(gardener));
+    if (result.accepted && result.event) {
+      this.bump();
+      this.persist();
+      this.post({ type: 'events', from: this.tabId, events: [result.event] });
+      this.emit();
     }
-    if (events.length === 0) return 0;
-    this.bump();
-    this.persist();
-    this.post({ type: 'events', from: this.tabId, events });
-    this.emit();
-    return events.length;
+    return result;
   }
 
-  /** 撤销一个操作：重放后广播快照；并发实做保留、关账状态不变 */
-  undoById(opId: string): void {
+  /** 操作级撤销：过滤本 op 事件后整体重放，广播快照让其他窗口对齐 */
+  undoById(opId: string): boolean {
     const next = undoOp(this.state, opId);
-    if (next === this.state) return;
+    if (next === this.state) return false;
     this.state = next;
     this.persist();
     this.post({ type: 'snapshot', from: this.tabId, events: this.state.events });
     this.emit();
+    return true;
   }
 
-  /** 测试/演示：以“另一标签页”身份注入事件，走与真实广播完全相同的合并路径 */
-  injectRemote(events: OverlayEvent[]): void {
-    const from = events[0]?.tabId ?? 'tab-neighbor';
+  /** 测试/演示：以“另一窗口”身份注入事件，走与真实广播完全相同的合并路径 */
+  injectRemote(events: SeedEvent[]): void {
+    const from = events[0]?.tabId ?? 'win-neighbor';
     this.onRemote({ type: 'events', from, events });
+  }
+
+  /** 构造一条来源为“另一窗口”的事件（不直接落盘，由 injectRemote 走统一合并路径） */
+  buildRemoteEvent(
+    kind: SeedEvent['kind'],
+    bagNo: number,
+    gardener: string,
+    extra: { note?: string; reason?: string } = {},
+  ): SeedEvent {
+    const ctx: ActorCtx = {
+      tabId: 'win-neighbor',
+      gardener,
+      now: Date.now(),
+      newId: () => `win-neighbor-${++this.seq}-${Date.now().toString(36)}`,
+    };
+    return buildEvent(kind, bagNo, ctx, extra);
   }
 
   async resetAll(): Promise<void> {
@@ -176,7 +173,7 @@ export class GardenStore {
     if (msg.type === 'events') {
       const fresh = msg.events.filter((e) => !known.has(e.id));
       if (fresh.length === 0) return;
-      // 整体重放，保证多标签页事件顺序最终一致
+      // 整体重放，保证多窗口事件顺序最终一致
       const merged = [...this.state.events, ...fresh].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
       this.state = replay(this.state.baseline, merged);
     } else {
@@ -206,7 +203,7 @@ export class GardenStore {
     const snapshot = this.state.events;
     this.saveTimer = setTimeout(() => {
       void saveEvents(snapshot);
-    }, 150);
+    }, 120);
   }
 
   private emit(): void {

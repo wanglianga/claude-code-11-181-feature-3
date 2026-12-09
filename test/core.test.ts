@@ -1,34 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import {
-  BED_COUNT,
-  CLOSE_DAY_INDEX,
-  DAY_COUNT,
-  SLOT_TYPES,
-  bedZone,
-  slotKey,
-  type OverlayEvent,
-  type SlotType,
+  BAG_COUNT,
+  BAGS_PER_GROUP,
+  GROUP_COUNT,
+  bagCode,
+  groupOfBag,
+  type ClaimVoucher,
+  type SeedEvent,
 } from '../src/core/types';
-import { generateBaseline } from '../src/core/baseline';
+import { generateSeedBaseline } from '../src/core/seeds';
 import {
-  canWriteDay,
-  computeTodoItems,
-  computeTodos,
+  checkEligibility,
+  checkVoucherConsistency,
   createEngineState,
-  executePaste,
-  getSlot,
-  planPaste,
-  planRegister,
+  decideAndClaim,
+  groupStats,
+  pendingBagsOfGroup,
   replay,
-  recomputeGardenTotals,
-  resolveConflictOne,
   undoOp,
   type ActorCtx,
   type EngineState,
 } from '../src/core/engine';
-import { parseTsv, buildDemoTsv } from '../src/core/clipboard';
 
-function actor(tabId = 'tab-A', gardener = '林畦', t = 1_700_000_000_000): ActorCtx {
+function actor(tabId = 'win-A', gardener = '林畦', t = 1_700_000_000_000): ActorCtx {
   let seq = 0;
   return {
     tabId,
@@ -39,301 +33,216 @@ function actor(tabId = 'tab-A', gardener = '林畦', t = 1_700_000_000_000): Act
 }
 
 function fresh(): EngineState {
-  return createEngineState(generateBaseline());
+  return createEngineState(generateSeedBaseline());
 }
 
-describe('确定性基线', () => {
-  it('同种子两次合成完全一致，规模为 480 畦 × 60 天 × 3 类位置', () => {
-    const b1 = generateBaseline();
-    const b2 = generateBaseline(42);
-    const b3 = generateBaseline(42);
-    expect(b1.slots.size).toBeGreaterThan(0);
-    expect(b2.slots).toEqual(b3.slots);
-    // 每畦每天都有三个可登记位置（可空），覆盖 480×60 全量键空间
-    let probe = 0;
-    for (let bedId = 1; bedId <= BED_COUNT; bedId++) {
-      for (let day = 0; day < DAY_COUNT; day++) {
-        for (const slot of SLOT_TYPES) {
-          if (b1.slots.has(slotKey(bedId, day, slot))) probe++;
-        }
-      }
+function ev(
+  kind: SeedEvent['kind'],
+  bagNo: number,
+  tabId: string,
+  gardener: string,
+  t: number,
+  extra: { note?: string; reason?: string } = {},
+): SeedEvent {
+  const id = `${tabId}-${kind}-${bagNo}-${t}`;
+  const base = { id, opId: id, bagNo, at: t, tabId, gardener };
+  if (kind === 'register') return { kind, ...base, note: extra.note ?? '登记说明' };
+  if (kind === 'revoke') return { kind, ...base, reason: extra.reason ?? '撤销原因' };
+  return { kind, ...base };
+}
+
+describe('确定性种袋基线', () => {
+  it('2400 个独立袋号、40 来源组各 60 袋，同种子结果完全一致', () => {
+    const b1 = generateSeedBaseline();
+    const b2 = generateSeedBaseline(99);
+    const b3 = generateSeedBaseline(99);
+    expect(b1.bags).toHaveLength(BAG_COUNT);
+    expect(b1.groups).toHaveLength(GROUP_COUNT);
+    expect(b2.bags).toEqual(b3.bags);
+    expect(b1.bags[0].bagNo).toBe(1);
+    expect(b1.bags[BAG_COUNT - 1].bagNo).toBe(BAG_COUNT);
+    // 袋号唯一
+    expect(new Set(b1.bags.map((b) => b.bagNo)).size).toBe(BAG_COUNT);
+    // 每组恰好 60 袋且共享同一来源说明字符串
+    for (let g = 1; g <= GROUP_COUNT; g++) {
+      const members = b1.bags.filter((b) => b.groupIndex === g);
+      expect(members).toHaveLength(BAGS_PER_GROUP);
+      expect(new Set(members.map((m) => m.sourceNote)).size).toBe(1);
     }
-    expect(probe).toBe(b1.slots.size);
-    expect([...b1.ownership.keys()].every((k) => k >= 1 && k <= BED_COUNT)).toBe(true);
+    // 相邻来源组长短交替
+    expect(b1.groups[0].noteSize).toBe('short');
+    expect(b1.groups[1].noteSize).toBe('long');
+    expect(b1.groups[1].sourceNote.length).toBeGreaterThan(b1.groups[0].sourceNote.length);
+  });
+
+  it('袋号码与来源组映射正确', () => {
+    expect(bagCode(1)).toBe('D-0001');
+    expect(bagCode(2400)).toBe('D-2400');
+    expect(groupOfBag(1)).toBe(1);
+    expect(groupOfBag(60)).toBe(1);
+    expect(groupOfBag(61)).toBe(2);
+    expect(groupOfBag(2400)).toBe(40);
   });
 });
 
-describe('关账列冲突', () => {
-  it('关账日任何写入被拒绝，且撤销无法解开关账', () => {
+describe('领取资格与即时裁决', () => {
+  it('未登记不可领取；登记后可领取；领取后不可重复领取', () => {
     const s = fresh();
-    const v = planRegister(s, { bedId: 3, day: CLOSE_DAY_INDEX, slot: 'observe', text: 'x', noteDay: CLOSE_DAY_INDEX });
-    expect(v.status).toBe('rejected');
-    expect(v.reason).toBe('closed');
-    expect(canWriteDay(CLOSE_DAY_INDEX)).toBe(false);
+    expect(checkEligibility(s, 10).eligible).toBe(false);
+    expect(checkEligibility(s, 10)).toMatchObject({ eligible: false, reason: 'not-registered' });
 
-    // 即使通过事件直接落到关账列，规则函数仍然拒绝后续写入
-    const cells = parseTsv(buildDemoTsv(4, 2, 1), 1, CLOSE_DAY_INDEX, 'observe', BED_COUNT, DAY_COUNT - 1);
-    const verdicts = planPaste(s, cells);
-    expect(verdicts.every((x) => x.day !== CLOSE_DAY_INDEX || x.status === 'rejected')).toBe(true);
+    const a = actor();
+    s.events.push(ev('register', 10, a.tabId, a.gardener, 1));
+    const st1 = replay(s.baseline, s.events);
+    Object.assign(s, st1);
+    expect(checkEligibility(s, 10).eligible).toBe(true);
 
-    // 关账是日期固有属性：任何 undo 之后依旧只读
-    const undone = undoOp(s, '不存在的 op');
-    expect(undone).toBe(s);
-    expect(canWriteDay(CLOSE_DAY_INDEX)).toBe(false);
+    const r = decideAndClaim(s, 10, actor('win-A', '林畦', 2));
+    expect(r.accepted).toBe(true);
+    expect(r.voucher?.claimant).toBe('林畦');
+    expect(r.decideMs).toBeGreaterThanOrEqual(0);
+    expect(checkEligibility(s, 10)).toMatchObject({ eligible: false, reason: 'already-claimed' });
+
+    // 再次领取立即拒绝，不产生新凭证
+    const r2 = decideAndClaim(s, 10, actor('win-A', '吴秧', 3));
+    expect(r2.accepted).toBe(false);
+    expect(r2.reason).toBe('already-claimed');
+    expect(s.vouchers).toHaveLength(1);
   });
 
-  it('拒绝格可定位：verdict 携带 bedId/day/slot 坐标', () => {
+  it('撤销后 180ms 语义内立即拒绝领取；重新登记重新上架', () => {
     const s = fresh();
-    const cells = parseTsv(buildDemoTsv(3, 3, 2), 10, CLOSE_DAY_INDEX - 1, 'actual', BED_COUNT, DAY_COUNT - 1);
-    const verdicts = planPaste(s, cells);
-    const rejected = verdicts.filter((v) => v.status === 'rejected');
-    expect(rejected.length).toBeGreaterThan(0);
-    for (const r of rejected) {
-      expect(r.day).toBe(CLOSE_DAY_INDEX);
-      expect(r.bedId).toBeGreaterThanOrEqual(1);
-      expect(SLOT_TYPES).toContain(r.slot);
-    }
-  });
-});
+    const a = actor();
+    let st = replay(s.baseline, [
+      ev('register', 20, a.tabId, a.gardener, 1),
+      ev('revoke', 20, a.tabId, a.gardener, 2, { reason: '标签不符' }),
+    ]);
+    Object.assign(s, st);
+    expect(checkEligibility(s, 20)).toMatchObject({ eligible: false, reason: 'revoked' });
+    const r = decideAndClaim(s, 20, actor('win-A', '林畦', 3));
+    expect(r.accepted).toBe(false);
+    expect(r.reason).toBe('revoked');
 
-describe('粘贴批次、冲突与撤销边界', () => {
-  it('32×24 粘贴：成功格同 op 一批，冲突/拒绝分流', () => {
-    const s = fresh();
-    const tsv = buildDemoTsv(32, 24, 7);
-    const cells = parseTsv(tsv, 5, CLOSE_DAY_INDEX - 10, 'observe', BED_COUNT, DAY_COUNT - 1);
-    expect(cells.length).toBe(32 * 24);
-    const verdicts = planPaste(s, cells);
-    const exec = executePaste(s, verdicts, actor());
-    expect(exec.events.length).toBe(exec.accepted.length);
-    expect(new Set(exec.events.map((e) => e.opId)).size).toBe(1); // 同一批次
-    expect(exec.rejected.every((v) => v.reason === 'closed')).toBe(true);
-    expect(exec.conflicts.length + exec.accepted.length + exec.rejected.length).toBe(cells.length);
+    st = replay(s.baseline, [...s.events, ev('register', 20, a.tabId, a.gardener, 4, { note: '重新登记' })]);
+    Object.assign(s, st);
+    expect(checkEligibility(s, 20).eligible).toBe(true);
+    const r2 = decideAndClaim(s, 20, actor('win-A', '林畦', 5));
+    expect(r2.accepted).toBe(true);
   });
 
-  it('撤销整批只移除本批事件，并发实做保留，基线值恢复', () => {
+  it('并发竞争：两窗口同领一袋，先领取者得，后到者被拒', () => {
     const s = fresh();
-    const bedId = 20;
-    const day = 33;
-    const slot: SlotType = 'actual';
-    // 选一个基线为空的位置保证粘贴成功
-    const before = getSlot(s, bedId, day, slot);
-    const tsv = buildDemoTsv(1, 1, 3);
-    const cells = parseTsv(tsv, bedId, day, slot, BED_COUNT, DAY_COUNT - 1);
-    const exec = executePaste(s, planPaste(s, cells), actor('tab-A'));
-    expect(exec.accepted.length).toBe(before ? 0 : 1);
-
-    if (before === null) {
-      const pastedText = getSlot(s, bedId, day, slot)!.text;
-      // 另一标签页在同畦别的位置登记实做
-      const remote: OverlayEvent = {
-        kind: 'register',
-        id: 'remote-1',
-        opId: 'remote-op-1',
-        bedId,
-        day: day + 1,
-        slot,
-        text: '邻页实做',
-        at: 2_000_000,
-        tabId: 'tab-B',
-        gardener: '沈青',
-        noteDay: day + 1,
-      };
-      s.events.push(remote);
-      const merged = replay(s.baseline, s.events);
-      Object.assign(s, merged);
-
-      const undone = undoOp(s, exec.opId);
-      expect(getSlot(undone, bedId, day, slot)).toBeNull(); // 本批粘贴被撤回
-      expect(getSlot(undone, bedId, day + 1, slot)?.text).toBe('邻页实做'); // 并发实做保留
-      expect(getSlot(undone, bedId, day, slot)?.text).not.toBe(pastedText);
-      expect(undone.events.find((e) => e.id === 'remote-1')).toBeDefined();
-    }
-  });
-
-  it('冲突逐格覆盖为独立 op，撤销互不影响', () => {
-    const s = fresh();
-    // 找一个基线已有 observe 的格
-    let target = { bedId: 1, day: 5 };
-    outer: for (let bedId = 1; bedId <= 40; bedId++) {
-      for (let day = 0; day < 20; day++) {
-        if (getSlot(s, bedId, day, 'observe') && day !== CLOSE_DAY_INDEX) {
-          target = { bedId, day };
-          break outer;
-        }
-      }
-    }
-    const verdict = planRegister(s, {
-      bedId: target.bedId,
-      day: target.day,
-      slot: 'observe',
-      text: '新观察',
-      noteDay: target.day,
-    });
-    expect(verdict.status).toBe('conflict');
-    const a = actor('tab-A');
-    const r = resolveConflictOne(s, verdict, a);
-    expect('event' in r).toBe(true);
-    const opId = (r as { event: OverlayEvent }).event.opId;
-    expect(getSlot(s, target.bedId, target.day, 'observe')?.text).toBe('新观察');
-
-    // 再来一个独立操作，撤销第一格不能影响第二格
-    const v2 = planRegister(s, { bedId: target.bedId, day: target.day + 1, slot: 'actual', text: '第二格', noteDay: target.day + 1 });
-    const r2 = resolveConflictOne(s, v2.status === 'conflict' ? v2 : { ...v2, status: 'conflict' as const }, a);
-    if ('event' in r2) {
-      const undone = undoOp(s, opId);
-      expect(getSlot(undone, target.bedId, target.day, 'observe')?.text).not.toBe('新观察');
-      expect(getSlot(undone, target.bedId, target.day + 1, 'actual')?.text).toBe('第二格');
-    }
-  });
-
-  it('同一次粘贴内重复位置被判为自身冲突', () => {
-    const s = fresh();
-    const tsv = ['同值', '同值'].join('\t');
-    const cells = parseTsv(tsv, 400, 40, 'observe', BED_COUNT, DAY_COUNT - 1);
-    // parseTsv 去重后只剩 1 格；构造显式重复再验 planPaste
-    const dup = [...cells, ...cells];
-    const verdicts = planPaste(s, dup);
-    expect(verdicts.some((v) => v.status === 'conflict' && v.reason === 'own-conflict')).toBe(true);
+    const a = actor('win-A');
+    let st = replay(s.baseline, [ev('register', 30, a.tabId, a.gardener, 1)]);
+    Object.assign(s, st);
+    // 两个 claim 事件进入事件流，重放只接受第一个
+    st = replay(s.baseline, [
+      ...s.events,
+      ev('claim', 30, 'win-A', '林畦', 2),
+      ev('claim', 30, 'win-B', '沈青', 3),
+    ]);
+    expect(st.bags.get(30)?.claimant).toBe('林畦');
+    expect(st.vouchers).toHaveLength(1);
   });
 });
 
-describe('并发登记', () => {
-  it('另一标签页写入后，本地预演识别为 concurrent 而非基线冲突', () => {
+describe('凭证留痕与来源快照', () => {
+  it('领取后撤销会使旧凭证失效并留痕，重新领取生成新凭证', () => {
     const s = fresh();
-    const bedId = 88;
-    const day = 34;
-    const slot: SlotType = 'actual';
-    const remote: OverlayEvent = {
-      kind: 'register',
-      id: 'r-1',
-      opId: 'r-op',
-      bedId,
-      day,
-      slot,
-      text: '邻页实做',
-      at: 1,
-      tabId: 'tab-B',
-      gardener: '沈青',
-      noteDay: day,
-    };
-    const next = replay(s.baseline, [...s.events, remote]);
-    const v = planRegister(next, { bedId, day, slot, text: '本页再写', noteDay: day });
-    expect(v.status).toBe('conflict');
-    expect(v.reason).toBe('concurrent');
-    expect(v.current?.tabId).toBe('tab-B');
+    const a = actor();
+    let st = replay(s.baseline, [
+      ev('register', 40, a.tabId, a.gardener, 1),
+      ev('claim', 40, 'win-A', '林畦', 2),
+      ev('revoke', 40, 'win-A', '林畦', 3, { reason: '现场撤销' }),
+    ]);
+    expect(st.vouchers).toHaveLength(1);
+    const old = st.vouchers[0];
+    expect(old.active).toBe(false);
+    expect(old.inactiveReason).toContain('撤销');
+    expect(old.sourceSnapshot).toBe(st.baseline.bags[39].sourceNote);
+
+    st = replay(st.baseline, [...st.events, ev('register', 40, a.tabId, a.gardener, 4), ev('claim', 40, 'win-B', '沈青', 5)]);
+    expect(st.vouchers).toHaveLength(2);
+    expect(st.vouchers[0].active).toBe(false);
+    expect(st.vouchers[1].active).toBe(true);
+    expect(st.vouchers[1].claimant).toBe('沈青');
+    expect(st.bags.get(40)?.claimant).toBe('沈青');
   });
-});
 
-describe('补录归原日期', () => {
-  it('登记在 D36、归属更早日期的观察，冲抵归属日待办而非登记日', () => {
+  it('两条独立复算路径的凭证逐条一致', () => {
     const s = fresh();
-    const regDay = 36;
-    const beforeItems = computeTodoItems(s, regDay);
-    // 动态挑选：归属日观察缺失，且登记日观察位置为空（保证可写）
-    const target = beforeItems.find(
-      (i) =>
-        i.day < regDay &&
-        i.missing.includes('observe') &&
-        i.day !== CLOSE_DAY_INDEX &&
-        !getSlot(s, i.bedId, regDay, 'observe'),
-    )!;
-    expect(target).toBeDefined();
-    const bedId = target.bedId;
-    const noteDay = target.day;
-
-    const plan = { bedId, day: regDay, slot: 'observe' as SlotType, text: '补交观察', noteDay };
-    expect(planRegister(s, plan).status).toBe('ok');
-    const ev = {
-      kind: 'register' as const,
-      id: 'bf-1',
-      opId: 'bf-op',
-      bedId,
-      day: regDay,
-      slot: 'observe' as SlotType,
-      text: '补交观察',
-      at: 5,
-      tabId: 'tab-A',
-      gardener: '林畦',
-      noteDay,
-    };
-    const next = replay(s.baseline, [...s.events, ev]);
-    const afterItems = computeTodoItems(next, regDay, { bedFilter: String(bedId) });
-    const afterItem = afterItems.find((i) => i.bedId === bedId && i.day === noteDay);
-    expect(afterItem?.missing.includes('observe')).not.toBe(true);
-    // 登记日 D36 的观察待办不受补录影响（补录不归 D36）
-    if (!getSlot(s, bedId, regDay, 'observe')) {
-      const d36 = afterItems.find((i) => i.bedId === bedId && i.day === regDay);
-      expect(d36?.missing.includes('observe')).toBe(true);
+    const events: SeedEvent[] = [];
+    let t = 1;
+    for (const bagNo of [5, 6, 7, 8]) {
+      events.push(ev('register', bagNo, 'win-A', '林畦', t++));
     }
+    events.push(ev('claim', 5, 'win-A', '林畦', t++));
+    events.push(ev('claim', 6, 'win-B', '沈青', t++));
+    events.push(ev('revoke', 6, 'win-A', '林畦', t++, { reason: '抽检不合格' }));
+    events.push(ev('register', 9, 'win-A', '林畦', t++));
+    events.push(ev('revoke', 9, 'win-A', '林畦', t++));
+    const st = replay(s.baseline, events);
+    const c = checkVoucherConsistency(st);
+    expect(c.ok).toBe(true);
+    expect(c.count).toBe(2);
   });
 });
 
-describe('两级待办小计', () => {
-  it('区级之和等于全园，且两条独立复算路径结果一致', () => {
+describe('操作级撤销边界', () => {
+  it('撤销领取后袋回到待领、凭证失效；撤销登记不影响他窗事件', () => {
     const s = fresh();
-    for (const today of [0, 15, 30, 42, 59]) {
-      const report = computeTodos(s, today);
-      const sumZones = Object.values(report.zones).reduce(
-        (acc, c) => ({
-          observe: acc.observe + c.observe,
-          delegate: acc.delegate + c.delegate,
-          actual: acc.actual + c.actual,
-          total: acc.total + c.total,
-        }),
-        { observe: 0, delegate: 0, actual: 0, total: 0 },
-      );
-      expect(sumZones).toEqual(report.garden);
-      expect(recomputeGardenTotals(s, today)).toEqual(report.garden);
-    }
+    const events = [
+      ev('register', 50, 'win-A', '林畦', 1),
+      ev('claim', 50, 'win-A', '林畦', 2),
+      ev('register', 51, 'win-B', '沈青', 3),
+    ];
+    let st = replay(s.baseline, events);
+    const claimOp = st.events.find((e) => e.kind === 'claim')!.opId;
+    st = undoOp(st, claimOp);
+    expect(st.bags.get(50)?.status).toBe('available');
+    expect(st.vouchers.every((v) => !v.active || v.bagNo !== 50)).toBe(true);
+    // 他窗登记原样保留
+    expect(st.bags.get(51)?.registerNote).toBe('登记说明');
+    expect(st.events.map((e) => e.id)).toContain(events[2].id);
   });
 
-  it('登记一条实做后两个层级同步减少且仍可复算一致', () => {
+  it('撤销不存在的 op 返回同一状态引用', () => {
     const s = fresh();
-    const today = 40;
-    const before = computeTodos(s, today);
-    // 找一个 actual 待办格
-    const target = computeTodoItems(s, today).find(
-      (i) => i.missing.includes('actual') && i.day !== CLOSE_DAY_INDEX,
-    )!;
-    const ev: OverlayEvent = {
-      kind: 'register',
-      id: 'a-1',
-      opId: 'a-op',
-      bedId: target.bedId,
-      day: target.day,
-      slot: 'actual',
-      text: '已完成',
-      at: 9,
-      tabId: 'tab-A',
-      gardener: '林畦',
-      noteDay: target.day,
-    };
-    const next = replay(s.baseline, [...s.events, ev]);
-    const after = computeTodos(next, today);
-    expect(after.garden.actual).toBe(before.garden.actual - 1);
-    const zone = bedZone(target.bedId);
-    expect(after.zones[zone].actual).toBe(before.zones[zone].actual - 1);
-    expect(recomputeGardenTotals(next, today)).toEqual(after.garden);
+    expect(undoOp(s, 'nope')).toBe(s);
   });
 });
 
-describe('撤销不越界', () => {
-  it('两个操作各自撤销后事件集合精确回到对应前缀', () => {
+describe('来源组待领统计', () => {
+  it('组内待领/已领/撤销/未登记四类计数自洽且总和为 60', () => {
     const s = fresh();
-    const e1: OverlayEvent = {
-      kind: 'register', id: 'e1', opId: 'op1', bedId: 2, day: 33, slot: 'observe',
-      text: '一', at: 1, tabId: 'tab-A', gardener: '林畦', noteDay: 33,
-    };
-    const e2: OverlayEvent = {
-      kind: 'register', id: 'e2', opId: 'op2', bedId: 2, day: 34, slot: 'actual',
-      text: '二', at: 2, tabId: 'tab-A', gardener: '林畦', noteDay: 34,
-    };
-    let st = replay(s.baseline, [e1, e2]);
-    st = undoOp(st, 'op2');
-    expect(st.events.map((e) => e.id)).toEqual(['e1']);
-    st = undoOp(st, 'op1');
-    expect(st.events.map((e) => e.id)).toEqual([]);
-    // 基线记录仍在
-    expect(st.slots.size).toBe(s.baseline.slots.size);
+    const g = 3;
+    const start = (g - 1) * BAGS_PER_GROUP;
+    const events: SeedEvent[] = [
+      ev('register', start + 1, 'win-A', '林畦', 1),
+      ev('register', start + 2, 'win-A', '林畦', 2),
+      ev('register', start + 3, 'win-A', '林畦', 3),
+      ev('claim', start + 1, 'win-A', '林畦', 4),
+      ev('revoke', start + 2, 'win-A', '林畦', 5),
+    ];
+    const st = replay(s.baseline, events);
+    const stats = groupStats(st, g);
+    expect(stats.pending).toBe(1); // 仅 start+3 登记待领
+    expect(stats.claimed).toBe(1);
+    expect(stats.revoked).toBe(1);
+    expect(stats.pending + stats.claimed + stats.revoked + stats.unregistered).toBe(BAGS_PER_GROUP);
+    expect(pendingBagsOfGroup(st, g).map((b) => b.bagNo)).toEqual([start + 3]);
+  });
+
+  it('凭证快照类型字段完整', () => {
+    const s = fresh();
+    const st = replay(s.baseline, [
+      ev('register', 70, 'win-A', '林畦', 1),
+      ev('claim', 70, 'win-A', '林畦', 2),
+    ]);
+    const v: ClaimVoucher = st.vouchers[0];
+    expect(v.seq).toBe(1);
+    expect(v.code).toBe(bagCode(70));
+    expect(v.sourceSnapshot.length).toBeGreaterThan(0);
+    expect(v.active).toBe(true);
   });
 });

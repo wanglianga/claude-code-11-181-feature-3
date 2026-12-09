@@ -1,44 +1,24 @@
 import {
-  BED_COUNT,
-  CLOSE_DAY_INDEX,
-  DAY_COUNT,
-  bedCode,
-  bedZone,
-  isClosedDay,
-  parseSlotKey,
-  slotKey,
-  type OverlayEvent,
-  type PasteCellPlan,
-  type PasteCellVerdict,
-  type RejectReason,
-  type SlotType,
-  type SlotView,
-  type TodoCounters,
-  type TodoReport,
+  BAG_COUNT,
+  BAGS_PER_GROUP,
+  type BagView,
+  type ClaimEligibility,
+  type ClaimResult,
+  type ClaimVoucher,
+  type OpSummary,
+  type SeedBag,
+  type SeedEvent,
 } from './types';
-import type { Baseline } from './baseline';
-
-export interface OwnershipView {
-  holder: string;
-  claimedDay: number;
-  returnedDay: number | null;
-}
-
-export interface OpSummary {
-  opId: string;
-  label: string;
-  at: number;
-  eventCount: number;
-  kind: 'paste' | 'register' | 'claim' | 'return';
-  tabId: string;
-}
+import type { SeedBaseline } from './seeds';
 
 export interface EngineState {
-  baseline: Baseline;
-  events: OverlayEvent[];
-  /** 基线 + 事件投影后的有效记录 */
-  slots: Map<string, SlotView>;
-  ownership: Map<number, OwnershipView>;
+  baseline: SeedBaseline;
+  events: SeedEvent[];
+  /** bagNo -> 动态视图（基线档案 + 事件投影） */
+  bags: Map<number, BagView>;
+  /** 全部历史领取凭证（含已失效），按领取顺序保存 */
+  vouchers: ClaimVoucher[];
+  voucherIndex: Map<string, ClaimVoucher>;
   ops: Map<string, OpSummary>;
   /** 单调版本号，每次变更递增，供 React/同步层使用 */
   version: number;
@@ -51,362 +31,342 @@ export interface ActorCtx {
   newId: () => string;
 }
 
-export function createEngineState(baseline: Baseline): EngineState {
-  // 基线不可变：浅拷贝 Map、共享 SlotView 对象，避免每次重放复制数万个对象
-  const slots = new Map<string, SlotView>(baseline.slots);
-  const ownership = new Map<number, OwnershipView>();
-  for (const [bedId, o] of baseline.ownership) {
-    ownership.set(bedId, { ...o });
+const OP_LABEL: Record<SeedEvent['kind'], string> = {
+  register: '登记',
+  revoke: '撤销',
+  claim: '领取',
+};
+
+function blankView(bag: SeedBag): BagView {
+  return {
+    ...bag,
+    status: 'available',
+    registerNote: '',
+    revokeReason: '',
+    claimant: '',
+    claimAt: 0,
+    claimTabId: '',
+    registerAt: 0,
+    registerTabId: '',
+    revokeAt: 0,
+    revokeTabId: '',
+    voucherId: '',
+    lastOpId: '',
+  };
+}
+
+export function createEngineState(baseline: SeedBaseline): EngineState {
+  const bags = new Map<number, BagView>();
+  for (const bag of baseline.bags) bags.set(bag.bagNo, blankView(bag));
+  return {
+    baseline,
+    events: [],
+    bags,
+    vouchers: [],
+    voucherIndex: new Map(),
+    ops: new Map(),
+    version: 0,
+  };
+}
+
+function touchOp(state: EngineState, e: SeedEvent): void {
+  const existing = state.ops.get(e.opId);
+  if (existing) {
+    existing.eventCount += 1;
+  } else {
+    state.ops.set(e.opId, {
+      opId: e.opId,
+      label: `${OP_LABEL[e.kind]} ${state.baseline.bags[e.bagNo - 1]?.code ?? `#${e.bagNo}`}`,
+      at: e.at,
+      eventCount: 1,
+      kind: e.kind,
+      tabId: e.tabId,
+      gardener: e.gardener,
+    });
   }
-  return { baseline, events: [], slots, ownership, ops: new Map(), version: 0 };
+}
+
+function deactivateVoucher(state: EngineState, voucherId: string, reason: string): void {
+  const v = state.voucherIndex.get(voucherId);
+  if (v && v.active) {
+    v.active = false;
+    v.inactiveReason = reason;
+  }
+}
+
+/** 单条事件投影；claim 在资格不满足时跳过（跨窗口并发竞争由重放顺序裁决，先领取者得） */
+function applyEvent(state: EngineState, e: SeedEvent): void {
+  const view = state.bags.get(e.bagNo);
+  if (!view) return;
+  state.events.push(e);
+  touchOp(state, e);
+
+  if (e.kind === 'register') {
+    view.registerNote = e.note;
+    view.registerAt = e.at;
+    view.registerTabId = e.tabId;
+    view.lastOpId = e.opId;
+    // 撤销后重新登记 = 重新上架：回到可领取（若未被领取）
+    if (view.status === 'revoked') {
+      view.status = 'available';
+      view.revokeReason = '';
+      view.revokeAt = 0;
+      view.revokeTabId = '';
+    }
+  } else if (e.kind === 'revoke') {
+    if (view.status === 'claimed' && view.voucherId) {
+      deactivateVoucher(state, view.voucherId, '该袋在领取后被撤销，凭证随之失效');
+      view.voucherId = '';
+    }
+    view.status = 'revoked';
+    view.revokeReason = e.reason;
+    view.revokeAt = e.at;
+    view.revokeTabId = e.tabId;
+    view.lastOpId = e.opId;
+  } else {
+    // claim：重放时再次核对资格，保证任何窗口重放结论一致
+    const verdict = eligibilityOf(view);
+    if (!verdict.eligible) return;
+    const voucherId = `voucher-${e.id}`;
+    const voucher: ClaimVoucher = {
+      voucherId,
+      seq: state.vouchers.length + 1,
+      bagNo: view.bagNo,
+      code: view.code,
+      groupId: view.groupId,
+      crop: view.crop,
+      variety: view.variety,
+      sourceSnapshot: view.sourceNote,
+      claimant: e.gardener,
+      claimAt: e.at,
+      claimTabId: e.tabId,
+      active: true,
+      inactiveReason: '',
+    };
+    state.vouchers.push(voucher);
+    state.voucherIndex.set(voucherId, voucher);
+    view.status = 'claimed';
+    view.claimant = e.gardener;
+    view.claimAt = e.at;
+    view.claimTabId = e.tabId;
+    view.voucherId = voucherId;
+    view.lastOpId = e.opId;
+  }
 }
 
 /** 从基线 + 全部叠加事件整体重放（撤销后的唯一事实来源） */
-export function replay(baseline: Baseline, events: OverlayEvent[]): EngineState {
+export function replay(baseline: SeedBaseline, events: SeedEvent[]): EngineState {
   const state = createEngineState(baseline);
   for (const e of events) applyEvent(state, e);
   state.version = events.length;
   return state;
 }
 
-function touchOp(state: EngineState, e: OverlayEvent, kind: OpSummary['kind'], label: string) {
-  const existing = state.ops.get(e.opId);
-  if (existing) {
-    existing.eventCount += 1;
-  } else {
-    state.ops.set(e.opId, { opId: e.opId, label, at: e.at, eventCount: 1, kind, tabId: e.tabId });
-  }
-}
-
-function applyEvent(state: EngineState, e: OverlayEvent): void {
-  state.events.push(e);
-  if (e.kind === 'register') {
-    state.slots.set(slotKey(e.bedId, e.day, e.slot), {
-      text: e.text,
-      at: e.at,
-      tabId: e.tabId,
-      source: 'overlay',
-      opId: e.opId,
-      noteDay: e.noteDay,
-    });
-    touchOp(state, e, 'register', '登记');
-  } else if (e.kind === 'claim') {
-    state.ownership.set(e.bedId, { holder: e.gardener, claimedDay: e.day, returnedDay: null });
-    touchOp(state, e, 'claim', '领畦');
-  } else if (e.kind === 'return') {
-    const cur = state.ownership.get(e.bedId);
-    state.ownership.set(e.bedId, {
-      holder: cur?.holder ?? e.gardener,
-      claimedDay: cur?.claimedDay ?? e.day,
-      returnedDay: e.day,
-    });
-    touchOp(state, e, 'return', '交还');
-  }
-}
-
-export function getSlot(state: EngineState, bedId: number, day: number, slot: SlotType): SlotView | null {
-  return state.slots.get(slotKey(bedId, day, slot)) ?? null;
-}
-
-/**
- * 关账规则：关账列（CLOSE_DAY_INDEX）的任何写入一律拒绝。
- * 该属性属于日期本身，不随登记/撤销变化 —— 撤销永远无法解开关账。
- */
-export function canWriteDay(day: number): boolean {
-  return !isClosedDay(day);
-}
-
-export interface RegisterPlan {
-  bedId: number;
-  day: number;
-  slot: SlotType;
-  text: string;
-  noteDay: number;
-}
-
-export interface RegisterVerdict extends RegisterPlan {
-  status: 'ok' | 'conflict' | 'rejected';
-  reason?: RejectReason;
-  current: SlotView | null;
-}
-
-/** 预演一次登记，不落盘 */
-export function planRegister(state: EngineState, plan: RegisterPlan): RegisterVerdict {
-  const current = getSlot(state, plan.bedId, plan.day, plan.slot);
-  if (!canWriteDay(plan.day)) {
-    return { ...plan, status: 'rejected', reason: 'closed', current };
-  }
-  if (current) {
-    const reason: RejectReason = current.source === 'overlay' ? 'concurrent' : 'own-conflict';
-    return { ...plan, status: 'conflict', reason, current };
-  }
-  return { ...plan, status: 'ok', current: null };
-}
-
-export function buildRegisterEvent(
-  state: EngineState,
-  plan: RegisterPlan,
-  ctx: ActorCtx,
-  opId = ctx.newId(),
-): OverlayEvent {
-  void state;
-  return {
-    kind: 'register',
-    id: ctx.newId(),
-    opId,
-    bedId: plan.bedId,
-    day: plan.day,
-    slot: plan.slot,
-    text: plan.text,
-    at: ctx.now,
-    tabId: ctx.tabId,
-    gardener: ctx.gardener,
-    noteDay: plan.noteDay,
-  };
-}
-
-export function commitEvent(state: EngineState, e: OverlayEvent): void {
+export function commitEvent(state: EngineState, e: SeedEvent): void {
   applyEvent(state, e);
   state.version += 1;
 }
 
-/** 粘贴预演：32×24 等 TSV 展开后的逐格判定 */
-export function planPaste(state: EngineState, cells: PasteCellPlan[]): PasteCellVerdict[] {
-  // 同一次粘贴内部去重：后出现的格视为对前一格的覆盖候选
-  const seen = new Map<string, number>();
-  return cells.map((c, i) => {
-    const key = slotKey(c.bedId, c.day, c.slot);
-    const prev = seen.get(key);
-    seen.set(key, i);
-    const current = getSlot(state, c.bedId, c.day, c.slot);
-    if (!canWriteDay(c.day)) {
-      return { ...c, status: 'rejected', reason: 'closed', current };
-    }
-    if (current) {
-      const reason: RejectReason = current.source === 'overlay' ? 'concurrent' : 'own-conflict';
-      return { ...c, status: 'conflict', reason, current };
-    }
-    if (prev !== undefined) {
-      return { ...c, status: 'conflict', reason: 'own-conflict', current };
-    }
-    return { ...c, status: 'ok', current: null };
-  });
+function eligibilityOf(view: BagView): ClaimEligibility {
+  if (view.status === 'revoked') return { eligible: false, reason: 'revoked' };
+  if (view.status === 'claimed') return { eligible: false, reason: 'already-claimed' };
+  if (!view.registerNote) return { eligible: false, reason: 'not-registered' };
+  return { eligible: true, reason: null };
 }
 
-export interface PasteExecution {
-  opId: string;
-  events: OverlayEvent[];
-  accepted: PasteCellVerdict[];
-  rejected: PasteCellVerdict[];
-  conflicts: PasteCellVerdict[];
+/** 领取资格预演：UI 领取按钮据此立即反映当前资格 */
+export function checkEligibility(state: EngineState, bagNo: number): ClaimEligibility {
+  const view = state.bags.get(bagNo);
+  if (!view) return { eligible: false, reason: 'not-registered' };
+  return eligibilityOf(view);
+}
+
+export function buildEvent(
+  kind: SeedEvent['kind'],
+  bagNo: number,
+  ctx: ActorCtx,
+  extra: { note?: string; reason?: string } = {},
+): SeedEvent {
+  const id = ctx.newId();
+  const base = { id, opId: id, bagNo, at: ctx.now, tabId: ctx.tabId, gardener: ctx.gardener };
+  if (kind === 'register') return { kind, ...base, note: extra.note ?? '' };
+  if (kind === 'revoke') return { kind, ...base, reason: extra.reason ?? '交换日现场撤销' };
+  return { kind, ...base };
 }
 
 /**
- * 执行一次粘贴：成功格共享同一个 opId（一批），拒绝格不产生事件，
- * 冲突格留给上层逐格处理（各自独立 op，可单独撤销）。
+ * 领取裁决 + 落盘：资格判定与事件提交在同一同步调用内完成，
+ * 返回 decideMs（引擎内裁决耗时），供 180ms 预算自检。
+ * 失去资格（被撤销/已被他窗领取/未登记）时不产生事件，accepted=false。
  */
-export function executePaste(
-  state: EngineState,
-  verdicts: PasteCellVerdict[],
-  ctx: ActorCtx,
-  overrides: ReadonlySet<string> = new Set(),
-): PasteExecution {
-  const opId = ctx.newId();
-  const events: OverlayEvent[] = [];
-  const accepted: PasteCellVerdict[] = [];
-  const rejected: PasteCellVerdict[] = [];
-  const conflicts: PasteCellVerdict[] = [];
-  const cellId = (v: PasteCellVerdict) => slotKey(v.bedId, v.day, v.slot);
-
-  for (const v of verdicts) {
-    if (v.status === 'rejected') {
-      rejected.push(v);
-      continue;
-    }
-    if (v.status === 'conflict' && !overrides.has(cellId(v))) {
-      conflicts.push(v);
-      continue;
-    }
-    // 冲突覆盖前再次核对最新状态（另一标签页可能刚写入）
-    const latest = getSlot(state, v.bedId, v.day, v.slot);
-    if (!canWriteDay(v.day)) {
-      rejected.push({ ...v, status: 'rejected', reason: 'closed', current: latest });
-      continue;
-    }
-    const e = buildRegisterEvent(
-      state,
-      { bedId: v.bedId, day: v.day, slot: v.slot, text: v.text, noteDay: v.day },
-      ctx,
-      opId,
-    );
-    commitEvent(state, e);
-    events.push(e);
-    accepted.push(v);
+export function decideAndClaim(state: EngineState, bagNo: number, ctx: ActorCtx): ClaimResult {
+  const t0 = performance.now();
+  const verdict = checkEligibility(state, bagNo);
+  if (!verdict.eligible) {
+    return {
+      accepted: false,
+      reason: verdict.reason,
+      voucher: null,
+      event: null,
+      decideMs: performance.now() - t0,
+    };
   }
-
-  // 批次标签
-  if (events.length > 0) {
-    state.ops.get(opId)!.label = `粘贴批次（${events.length} 格）`;
-    state.ops.get(opId)!.kind = 'paste';
-  }
-  return { opId, events, accepted, rejected, conflicts };
-}
-
-/** 冲突格逐格处理：独立 opId，撤销只影响这一格 */
-export function resolveConflictOne(
-  state: EngineState,
-  v: PasteCellVerdict,
-  ctx: ActorCtx,
-): { event: OverlayEvent } | { skipped: true } {
-  if (!canWriteDay(v.day)) return { skipped: true };
-  const e = buildRegisterEvent(
-    state,
-    { bedId: v.bedId, day: v.day, slot: v.slot, text: v.text, noteDay: v.day },
-    ctx,
-  );
+  const e = buildEvent('claim', bagNo, ctx);
   commitEvent(state, e);
-  state.ops.get(e.opId)!.label = `冲突覆盖 ${v.bedId}#${v.day}`;
-  return { event: e };
+  const voucher = state.voucherIndex.get(`voucher-${e.id}`) ?? null;
+  return { accepted: true, reason: null, voucher, event: e, decideMs: performance.now() - t0 };
 }
 
 /**
  * 操作级撤销：只移除属于该 op 的事件，然后从基线整体重放。
- * 其他标签页/其他 op 的并发实做原样保留；关账列没有事件可移除，关账状态不变。
+ * 其他窗口的事件原样保留；被撤销的领取若其前置登记仍在，凭证会随重放重新生效。
  */
 export function undoOp(state: EngineState, opId: string): EngineState {
-  const summary = state.ops.get(opId);
-  if (!summary) return state;
+  if (!state.ops.has(opId)) return state;
   const remaining = state.events.filter((e) => e.opId !== opId);
-  const next = replay(state.baseline, remaining);
-  return next;
+  return replay(state.baseline, remaining);
 }
 
 export function listOps(state: EngineState): OpSummary[] {
-  return [...state.ops.values()].sort((a, b) => b.at - a.at);
+  return [...state.ops.values()].sort((a, b) => b.at - a.at || a.opId.localeCompare(b.opId));
 }
 
-// ---------- 两级待办小计（可从相同有效记录独立复算） ----------
+// ---------- 来源组统计与待领记录 ----------
 
-function emptyCounters(): TodoCounters {
-  return { observe: 0, delegate: 0, actual: 0, total: 0 };
+export interface GroupStats {
+  groupIndex: number;
+  groupId: string;
+  total: number;
+  /** 已登记且仍可领取（待领） */
+  pending: number;
+  claimed: number;
+  revoked: number;
+  unregistered: number;
 }
+
+export function groupStats(state: EngineState, groupIndex: number): GroupStats {
+  const start = (groupIndex - 1) * BAGS_PER_GROUP;
+  const stats: GroupStats = {
+    groupIndex,
+    groupId: state.baseline.groups[groupIndex - 1].groupId,
+    total: BAGS_PER_GROUP,
+    pending: 0,
+    claimed: 0,
+    revoked: 0,
+    unregistered: 0,
+  };
+  for (let i = 0; i < BAGS_PER_GROUP; i++) {
+    const v = state.bags.get(start + i + 1)!;
+    if (v.status === 'revoked') stats.revoked += 1;
+    else if (v.status === 'claimed') stats.claimed += 1;
+    else if (v.registerNote) stats.pending += 1;
+    else stats.unregistered += 1;
+  }
+  return stats;
+}
+
+/** 全量待领袋号（进入新来源组时 700ms 内可查的“待领记录”数据源） */
+export function pendingBagsOfGroup(state: EngineState, groupIndex: number): BagView[] {
+  const start = (groupIndex - 1) * BAGS_PER_GROUP;
+  const out: BagView[] = [];
+  for (let i = 0; i < BAGS_PER_GROUP; i++) {
+    const v = state.bags.get(start + i + 1)!;
+    if (v.status === 'available' && v.registerNote) out.push(v);
+  }
+  return out;
+}
+
+// ---------- 凭证独立复算（第二条事实路径） ----------
 
 /**
- * 生效记录索引：每条记录按其归属日期（补录取 noteDay，否则取所在列）归位。
- * 单个 Set 覆盖全部有效记录，避免为 480 畦各建多个 Set 的上千次堆分配；
- * 补录到 D36、归属 D29 的记录只冲抵 D29，不冲抵 D36。
+ * 独立复算：不依赖 EngineState 的投影结果，仅按事件流重新折叠出凭证清单，
+ * UI 实时比对两条路径的凭证序号/领取人/有效标记是否逐条一致。
  */
-type EffectiveKeyIndex = Set<string>;
+export function recomputeVouchers(baseline: SeedBaseline, events: SeedEvent[]): ClaimVoucher[] {
+  const status = new Map<number, { status: BagView['status']; note: boolean; voucherId: string }>();
+  const vouchers: ClaimVoucher[] = [];
+  const index = new Map<string, ClaimVoucher>();
+  for (const bag of baseline.bags) status.set(bag.bagNo, { status: 'available', note: false, voucherId: '' });
 
-const effectiveKeyCache = new WeakMap<Map<string, SlotView>, { version: number; index: EffectiveKeyIndex }>();
-
-function getEffectiveKeys(state: EngineState): EffectiveKeyIndex {
-  const cached = effectiveKeyCache.get(state.slots);
-  if (cached && cached.version === state.version) return cached.index;
-  const index: EffectiveKeyIndex = new Set();
-  for (const [key, view] of state.slots) {
-    const { bedId, day, slot } = parseSlotKey(key);
-    index.add(slotKey(bedId, view.noteDay ?? day, slot));
-  }
-  effectiveKeyCache.set(state.slots, { version: state.version, index });
-  return index;
-}
-
-/** 某畦某日某槽是否存在有效记录（补录按归属日期 noteDay 归位） */
-function hasRecord(keys: EffectiveKeyIndex, bedId: number, day: number, slot: SlotType): boolean {
-  return keys.has(slotKey(bedId, day, slot));
-}
-
-export interface TodoItemsOptions {
-  bedFilter?: string;
-  limit?: number;
-}
-
-/**
- * 两级小计（区级 → 全园），只产出计数器、不构建明细数组，
- * 避免 today 接近季末时一次性生成数万个临时待办对象。
- */
-export function computeTodos(state: EngineState, todayIndex: number): TodoReport {
-  const zones: Record<number, TodoCounters> = {};
-  for (let z = 1; z <= 8; z++) zones[z] = emptyCounters();
-  const garden = emptyCounters();
-  const keys = getEffectiveKeys(state);
-  const horizon = Math.min(todayIndex, DAY_COUNT - 1);
-
-  for (let bedId = 1; bedId <= BED_COUNT; bedId++) {
-    const zone = bedZone(bedId);
-    for (let day = 0; day <= horizon; day++) {
-      const hasObs = hasRecord(keys, bedId, day, 'observe');
-      const hasAct = hasRecord(keys, bedId, day, 'actual');
-      const hasDel = hasRecord(keys, bedId, day, 'delegate');
-      if (!hasObs) {
-        zones[zone].observe += 1;
-        zones[zone].total += 1;
-        garden.observe += 1;
-        garden.total += 1;
+  for (const e of events) {
+    const cur = status.get(e.bagNo);
+    if (!cur) continue;
+    if (e.kind === 'register') {
+      cur.note = true;
+      if (cur.status === 'revoked') cur.status = 'available';
+    } else if (e.kind === 'revoke') {
+      if (cur.status === 'claimed' && cur.voucherId) {
+        const v = index.get(cur.voucherId);
+        if (v) {
+          v.active = false;
+          v.inactiveReason = '该袋在领取后被撤销，凭证随之失效';
+        }
+        cur.voucherId = '';
       }
-      if (!hasAct) {
-        zones[zone].actual += 1;
-        zones[zone].total += 1;
-        garden.actual += 1;
-        garden.total += 1;
-      }
-      if (hasDel && !hasAct) {
-        zones[zone].delegate += 1;
-        zones[zone].total += 1;
-        garden.delegate += 1;
-        garden.total += 1;
-      }
+      cur.status = 'revoked';
+    } else {
+      if (cur.status !== 'available' || !cur.note) continue;
+      const bag = baseline.bags[e.bagNo - 1];
+      const voucherId = `voucher-${e.id}`;
+      const v: ClaimVoucher = {
+        voucherId,
+        seq: vouchers.length + 1,
+        bagNo: e.bagNo,
+        code: bag.code,
+        groupId: bag.groupId,
+        crop: bag.crop,
+        variety: bag.variety,
+        sourceSnapshot: bag.sourceNote,
+        claimant: e.gardener,
+        claimAt: e.at,
+        claimTabId: e.tabId,
+        active: true,
+        inactiveReason: '',
+      };
+      vouchers.push(v);
+      index.set(voucherId, v);
+      cur.status = 'claimed';
+      cur.voucherId = voucherId;
     }
   }
-  return { zones, garden, items: [] };
+  return vouchers;
 }
 
-/** 按需构建待办明细：支持畦号过滤与条数上限，UI 只取需要的量 */
-export function computeTodoItems(
-  state: EngineState,
-  todayIndex: number,
-  opts: TodoItemsOptions = {},
-): TodoReport['items'] {
-  const keys = getEffectiveKeys(state);
-  const horizon = Math.min(todayIndex, DAY_COUNT - 1);
-  const limit = opts.limit ?? Number.POSITIVE_INFINITY;
-  const q = opts.bedFilter?.trim();
-  const items: TodoReport['items'] = [];
-  for (let bedId = 1; bedId <= BED_COUNT && items.length < limit; bedId++) {
-    if (q && !bedCode(bedId).includes(q) && String(bedId) !== q) continue;
-    for (let day = 0; day <= horizon; day++) {
-      const hasObs = hasRecord(keys, bedId, day, 'observe');
-      const hasAct = hasRecord(keys, bedId, day, 'actual');
-      const hasDel = hasRecord(keys, bedId, day, 'delegate');
-      const missing: SlotType[] = [];
-      if (!hasObs) missing.push('observe');
-      if (!hasAct) missing.push('actual');
-      if (hasDel && !hasAct) missing.push('delegate');
-      if (missing.length > 0) {
-        items.push({ bedId, day, missing });
-        if (items.length >= limit) break;
-      }
+export interface VoucherConsistency {
+  ok: boolean;
+  count: number;
+  mismatch: string[];
+}
+
+/** 两条路径逐条核对凭证（序号、袋号、领取人、有效状态、失效原因） */
+export function checkVoucherConsistency(state: EngineState): VoucherConsistency {
+  const other = recomputeVouchers(state.baseline, state.events);
+  const mismatch: string[] = [];
+  if (other.length !== state.vouchers.length) {
+    mismatch.push(`凭证数量 ${state.vouchers.length} vs 复算 ${other.length}`);
+  }
+  const n = Math.min(other.length, state.vouchers.length);
+  for (let i = 0; i < n; i++) {
+    const a = state.vouchers[i];
+    const b = other[i];
+    const fields: Array<[keyof ClaimVoucher, unknown, unknown]> = [
+      ['seq', a.seq, b.seq],
+      ['bagNo', a.bagNo, b.bagNo],
+      ['claimant', a.claimant, b.claimant],
+      ['active', a.active, b.active],
+      ['voucherId', a.voucherId, b.voucherId],
+      ['inactiveReason', a.inactiveReason, b.inactiveReason],
+      ['sourceSnapshot', a.sourceSnapshot, b.sourceSnapshot],
+    ];
+    for (const [field, x, y] of fields) {
+      if (x !== y) mismatch.push(`#${i + 1} 字段 ${field}: ${String(x)} vs ${String(y)}`);
     }
   }
-  return items;
+  return { ok: mismatch.length === 0, count: state.vouchers.length, mismatch };
 }
 
-/** 独立复算路径：只依据有效 slot 记录逐条聚合，结果必须与 computeTodos 的全园行一致 */
-export function recomputeGardenTotals(state: EngineState, todayIndex: number): TodoCounters {
-  const totals = emptyCounters();
-  const keys = getEffectiveKeys(state);
-  const horizon = Math.min(todayIndex, DAY_COUNT - 1);
-  for (let bedId = 1; bedId <= BED_COUNT; bedId++) {
-    for (let day = 0; day <= horizon; day++) {
-      if (!hasRecord(keys, bedId, day, 'observe')) totals.observe += 1;
-      if (!hasRecord(keys, bedId, day, 'actual')) totals.actual += 1;
-      if (hasRecord(keys, bedId, day, 'delegate') && !hasRecord(keys, bedId, day, 'actual'))
-        totals.delegate += 1;
-    }
-  }
-  totals.total = totals.observe + totals.delegate + totals.actual;
-  return totals;
+export function vouchersOfBag(state: EngineState, bagNo: number): ClaimVoucher[] {
+  return state.vouchers.filter((v) => v.bagNo === bagNo);
 }
 
-export { CLOSE_DAY_INDEX };
+export { BAG_COUNT, BAGS_PER_GROUP };
